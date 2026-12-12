@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import {
+  copyFile,
   mkdtemp,
   mkdir,
   readFile,
@@ -27,6 +28,7 @@ import type { WatchSnapshot } from "../src/types.js";
 const execFileAsync = promisify(execFile);
 const repositoryRoot = path.resolve(import.meta.dirname, "..");
 const cliPath = path.join(repositoryRoot, "dist", "cli.js");
+const fixtureSources = path.join(repositoryRoot, "test", "fixtures");
 const fixtureNodeModules = path.resolve(
   process.env.VITEST_DAEMON_FIXTURE_NODE_MODULES ??
     path.join(repositoryRoot, "node_modules"),
@@ -39,6 +41,24 @@ const fixtureEnvironment = { ...process.env };
 delete fixtureEnvironment.NODE_PATH;
 
 type CommandResult = { stdout: string; stderr: string };
+
+async function writeWatchCase(
+  root: string,
+  file: string,
+  ...args: Parameters<typeof import("./fixtures/watch-case.js").watchCase>
+) {
+  await writeFile(
+    path.join(root, file),
+    `import { watchCase } from './watch-case.ts';\nwatchCase(...${JSON.stringify(args)});\n`,
+  );
+}
+
+async function writeConfig(root: string, test: object) {
+  await writeFile(
+    path.join(root, "vitest.config.mjs"),
+    `export default ${JSON.stringify({ test })}\n`,
+  );
+}
 
 async function command(
   root: string,
@@ -82,6 +102,12 @@ async function waitForOutputMarker(
   );
 }
 
+async function releaseWatchCase(root: string, name: string, gate: string) {
+  await waitForOutputMarker(root, name, `${gate}-started`);
+  expect(await snapshot(root, name)).toEqual({ state: "checking" });
+  await writeFile(path.join(root, gate), "release");
+}
+
 async function createFixture(
   label: string,
   linkNodeModules = true,
@@ -103,6 +129,15 @@ async function createFixture(
   );
   await writePassingTest(directory, `${label}-pass`);
   return directory;
+}
+
+async function createWatchFixture(label: string) {
+  const root = await createFixture(label);
+  await copyFile(
+    path.join(fixtureSources, "watch-case.ts"),
+    path.join(root, "watch-case.ts"),
+  );
+  return root;
 }
 
 async function writePassingTest(
@@ -191,6 +226,19 @@ async function waitForSnapshot(
   throw new Error(
     `Timed out waiting for ${state}; current snapshot: ${JSON.stringify(current)}`,
   );
+}
+
+async function waitForSettled(
+  root: string,
+  name: string,
+): Promise<WatchSnapshot> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const current = await snapshot(root, name);
+    if (current.state !== "checking") return current;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`Timed out waiting for ${name} to settle`);
 }
 
 async function stopAll(root: string): Promise<void> {
@@ -485,6 +533,155 @@ describe(
 );
 
 describe("vitest-daemon CLI", { concurrent: false }, () => {
+  it("retains unchanged results after a partial rerun and recovers the failure", async () => {
+    const root = await createWatchFixture("partial-rerun");
+    await writeConfig(root, { reporters: ["verbose"], include: ["*.test.ts"] });
+    const a = path.join(root, "a.test.ts");
+    await rm(path.join(root, "sample.test.mjs"));
+    await writeWatchCase(
+      root,
+      "a.test.ts",
+      "A",
+      false,
+      null,
+      "initial-a-executed",
+    );
+    await writeWatchCase(root, "b.test.ts", "B", true);
+    await command(root, "start", "partial");
+    expect(await waitForSettled(root, "partial")).toMatchObject({
+      state: "failed",
+      counts: { passed: 1, failed: 1, skipped: 0 },
+      failures: [{ file: "a.test.ts", test: "A" }],
+    });
+
+    await writeWatchCase(root, "b.test.ts", "B rerun", true, "b-rerun");
+    await releaseWatchCase(root, "partial", "b-rerun");
+    expect(await waitForSettled(root, "partial")).toMatchObject({
+      state: "failed",
+      counts: { passed: 1, failed: 1, skipped: 0 },
+      failures: [{ file: "a.test.ts", test: "A" }],
+      unhandledErrors: [],
+    });
+    expect(
+      (await output(root, "partial"))
+        .toString()
+        .replace(/\u001b\[[0-9;]*m/g, "")
+        .split(/\r?\n/)
+        .filter((line) => line.trim() === "initial-a-executed"),
+    ).toHaveLength(1);
+
+    await writeWatchCase(root, "a.test.ts", "A corrected", true, "a-corrected");
+    await releaseWatchCase(root, "partial", "a-corrected");
+    expect(await waitForSnapshot(root, "partial", "passed")).toMatchObject({
+      counts: { passed: 2, failed: 0, skipped: 0 },
+      failures: [],
+      unhandledErrors: [],
+    });
+
+    await writeWatchCase(
+      root,
+      "a.test.ts",
+      "A fails again",
+      false,
+      "a-fails-again",
+    );
+    await releaseWatchCase(root, "partial", "a-fails-again");
+    expect(await waitForSnapshot(root, "partial", "failed")).toMatchObject({
+      counts: { passed: 1, failed: 1, skipped: 0 },
+      failures: [{ file: "a.test.ts", test: "A fails again" }],
+    });
+    await rm(a);
+    expect(await waitForSnapshot(root, "partial", "passed")).toMatchObject({
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      unhandledErrors: [],
+    });
+  }, 60_000);
+
+  it("keeps results for the same file in different projects and removes both when deleted", async () => {
+    const root = await createWatchFixture("project-identity");
+    await rm(path.join(root, "sample.test.mjs"));
+    await writeConfig(root, {
+      reporters: ["verbose"],
+      projects: [
+        {
+          test: {
+            name: "alpha",
+            include: ["shared.test.ts", "other.test.ts"],
+            env: { PROJECT_RESULT: "fail" },
+          },
+        },
+        {
+          test: {
+            name: "beta",
+            include: ["shared.test.ts"],
+            env: { PROJECT_RESULT: "pass" },
+          },
+        },
+      ],
+    });
+    const shared = path.join(root, "shared.test.ts");
+    await copyFile(path.join(fixtureSources, "shared-project.ts"), shared);
+    await writeWatchCase(root, "other.test.ts", "other", true);
+    await command(root, "start", "projects");
+    expect(await waitForSettled(root, "projects")).toMatchObject({
+      state: "failed",
+      counts: { passed: 2, failed: 1, skipped: 0 },
+      failures: [{ project: "alpha", file: "shared.test.ts", test: "shared" }],
+    });
+    await writeWatchCase(
+      root,
+      "other.test.ts",
+      "other rerun",
+      true,
+      "project-other-rerun",
+    );
+    await releaseWatchCase(root, "projects", "project-other-rerun");
+    expect(await waitForSettled(root, "projects")).toMatchObject({
+      state: "failed",
+      counts: { passed: 2, failed: 1, skipped: 0 },
+      failures: [{ project: "alpha", file: "shared.test.ts", test: "shared" }],
+      unhandledErrors: [],
+    });
+    await rm(shared);
+    expect(await waitForSnapshot(root, "projects", "passed")).toMatchObject({
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      unhandledErrors: [],
+    });
+  }, 60_000);
+
+  it("retains an unchanged failing suite hook when another file reruns", async () => {
+    const root = await createWatchFixture("suite-hook");
+    await rm(path.join(root, "sample.test.mjs"));
+    await writeConfig(root, { reporters: ["verbose"], include: ["*.test.ts"] });
+    await copyFile(
+      path.join(fixtureSources, "nested-hook.ts"),
+      path.join(root, "a.test.ts"),
+    );
+    await writeWatchCase(root, "b.test.ts", "B", true);
+    await command(root, "start", "hooks");
+    const failure = {
+      state: "failed",
+      counts: { passed: 1, failed: 0, skipped: 1 },
+      failures: expect.arrayContaining([
+        expect.objectContaining({
+          file: "a.test.ts",
+          errors: expect.arrayContaining([
+            expect.objectContaining({ message: "nested hook failure" }),
+          ]),
+        }),
+      ]),
+      unhandledErrors: [],
+    };
+    expect(await waitForSnapshot(root, "hooks", "failed")).toMatchObject(
+      failure,
+    );
+    await writeWatchCase(root, "b.test.ts", "B rerun", true, "hook-b-rerun");
+    await releaseWatchCase(root, "hooks", "hook-b-rerun");
+    expect(await waitForSettled(root, "hooks")).toMatchObject(failure);
+  }, 60_000);
+
   it.each(["hang", "reject", "socket-lost", "startup-hang"])(
     "verifies process and listener exit when shutdown encounters %s",
     async (mode) => {

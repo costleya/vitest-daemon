@@ -4,6 +4,8 @@ import type {
   TestCase,
   TestModule,
   TestRunEndReason,
+  TestSpecification,
+  Vitest,
 } from "vitest/node";
 
 import type { SnapshotError, SnapshotFailure, WatchSnapshot } from "./types.js";
@@ -49,8 +51,11 @@ function testFailure(test: TestCase): SnapshotFailure {
   };
 }
 
-function moduleFailure(module: TestModule): SnapshotFailure | undefined {
-  const errors = module.errors().map(serializeError);
+function moduleFailure(
+  module: TestModule,
+  sourceErrors: ReadonlyArray<SerializedError> = module.errors(),
+): SnapshotFailure | undefined {
+  const errors = sourceErrors.map(serializeError);
   if (errors.length === 0) return undefined;
   return {
     ...(module.project.name ? { project: String(module.project.name) } : {}),
@@ -61,16 +66,38 @@ function moduleFailure(module: TestModule): SnapshotFailure | undefined {
 
 export class SnapshotReporter implements Reporter {
   readonly #sink: SnapshotSink;
+  #vitest?: Vitest;
+  #unhandledErrors: ReadonlyArray<SerializedError> = [];
+  #checking = true;
+  #unexplainedFailure = false;
+  readonly #removed = new Set<string>();
 
   constructor(sink: SnapshotSink) {
     this.#sink = sink;
   }
 
+  onInit(vitest: Vitest): void {
+    this.#vitest = vitest;
+    this.#unhandledErrors = [];
+    this.#unexplainedFailure = false;
+    this.#removed.clear();
+  }
+
+  onTestRemoved(trigger?: string): void {
+    if (trigger) this.#removed.add(trigger);
+    if (!this.#checking) this.#publish([], this.#unhandledErrors);
+  }
+
   onWatcherRerun(): void {
+    this.#checking = true;
     this.#sink({ state: "checking" });
   }
 
-  onTestRunStart(): void {
+  onTestRunStart(specifications: ReadonlyArray<TestSpecification> = []): void {
+    for (const specification of specifications) {
+      this.#removed.delete(specification.moduleId);
+    }
+    this.#checking = true;
     this.#sink({ state: "checking" });
   }
 
@@ -79,12 +106,34 @@ export class SnapshotReporter implements Reporter {
     unhandledErrors: ReadonlyArray<SerializedError>,
     reason: TestRunEndReason,
   ): void {
+    this.#checking = false;
+    this.#unhandledErrors = unhandledErrors;
+    this.#unexplainedFailure =
+      reason === "interrupted" ||
+      (reason === "failed" &&
+        unhandledErrors.length === 0 &&
+        !modules.some((module) => !module.ok()));
+    this.#publish(modules, unhandledErrors);
+  }
+
+  #publish(
+    modules: ReadonlyArray<TestModule>,
+    unhandledErrors: ReadonlyArray<SerializedError>,
+  ): void {
     const counts = { passed: 0, failed: 0, skipped: 0 };
     const failures: SnapshotFailure[] = [];
+    let failedModule = false;
 
-    for (const module of modules) {
+    for (const module of this.#vitest?.state.getTestModules() ?? modules) {
+      if (this.#removed.has(module.moduleId)) continue;
+      if (module.state() === "failed") failedModule = true;
       const collectionFailure = moduleFailure(module);
       if (collectionFailure) failures.push(collectionFailure);
+
+      for (const suite of module.children.allSuites()) {
+        const suiteFailure = moduleFailure(module, suite.errors());
+        if (suiteFailure) failures.push(suiteFailure);
+      }
 
       for (const test of module.children.allTests()) {
         const state = test.result().state;
@@ -99,7 +148,8 @@ export class SnapshotReporter implements Reporter {
     const serializedUnhandledErrors = unhandledErrors.map(serializeError);
     this.#sink({
       state:
-        reason === "passed" &&
+        !this.#unexplainedFailure &&
+        !failedModule &&
         failures.length === 0 &&
         serializedUnhandledErrors.length === 0
           ? "passed"

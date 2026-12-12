@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { TestModule } from "vitest/node";
+import type { TestModule, TestSpecification, Vitest } from "vitest/node";
 
 import { SnapshotReporter } from "../src/snapshot-reporter.js";
 import type { WatchSnapshot } from "../src/types.js";
@@ -28,8 +28,11 @@ function moduleWithTests(
   return {
     project: { name: "unit" },
     relativeModuleId: "test/example.test.ts",
+    ok: () => !states.includes("failed"),
+    state: () => (states.includes("failed") ? "failed" : "passed"),
     errors: () => [],
     children: {
+      allSuites: function* () {},
       allTests: function* () {
         yield* tests;
       },
@@ -38,6 +41,92 @@ function moduleWithTests(
 }
 
 describe("SnapshotReporter", () => {
+  it("does not restore a removed file from a late collection, but accepts its recreation", () => {
+    let current: WatchSnapshot = { state: "checking" };
+    const removedPath = "/fixture/a.test.ts";
+    const removed = Object.assign(moduleWithTests(["failed"]), {
+      moduleId: removedPath,
+    });
+    const retained = Object.assign(moduleWithTests(["passed"]), {
+      moduleId: "/fixture/b.test.ts",
+    });
+    let modules = [removed, retained];
+    const reporter = new SnapshotReporter((snapshot) => {
+      current = snapshot;
+    });
+    reporter.onInit({
+      state: { getTestModules: () => modules },
+    } as unknown as Vitest);
+    reporter.onTestRunEnd(modules, [], "failed");
+    reporter.onTestRunStart([]);
+    reporter.onTestRemoved(removedPath);
+    expect(current).toEqual({ state: "checking" });
+    // The worker finishes after removal and Vitest has reinserted its stale module.
+    reporter.onTestRunEnd([removed, retained], [], "failed");
+    expect(current).toMatchObject({
+      state: "passed",
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+    });
+    const recreated = Object.assign(moduleWithTests(["passed"]), {
+      moduleId: removedPath,
+    });
+    reporter.onTestRunStart([
+      { moduleId: removedPath } as unknown as TestSpecification,
+    ]);
+    modules = [recreated, retained];
+    reporter.onTestRunEnd([recreated], [], "passed");
+    expect(current).toMatchObject({
+      state: "passed",
+      counts: { passed: 2, failed: 0, skipped: 0 },
+      failures: [],
+    });
+  });
+
+  it("keeps checking when a file is removed during a run", () => {
+    let current: WatchSnapshot = { state: "checking" };
+    let modules = [moduleWithTests(["failed"])];
+    const reporter = new SnapshotReporter((snapshot) => {
+      current = snapshot;
+    });
+    reporter.onInit({
+      state: { getTestModules: () => modules },
+    } as unknown as Vitest);
+    reporter.onTestRunEnd(modules, [], "failed");
+    reporter.onTestRunStart([]);
+    modules = [];
+    reporter.onTestRemoved("/fixture/a.test.ts");
+    expect(current).toEqual({ state: "checking" });
+    reporter.onTestRunEnd([], [], "passed");
+    expect(current).toMatchObject({
+      state: "passed",
+      counts: { passed: 0, failed: 0, skipped: 0 },
+      failures: [],
+    });
+  });
+
+  it.each(["failed", "interrupted"] as const)(
+    "keeps an unexplained %s run failed after a file is removed",
+    (reason) => {
+      let current: WatchSnapshot = { state: "checking" };
+      let modules = [moduleWithTests(["passed"])];
+      const reporter = new SnapshotReporter((snapshot) => {
+        current = snapshot;
+      });
+      reporter.onInit({
+        state: { getTestModules: () => modules },
+      } as unknown as Vitest);
+      reporter.onTestRunEnd(modules, [], reason);
+      modules = [];
+      reporter.onTestRemoved("/fixture/a.test.ts");
+      expect(current).toMatchObject({
+        state: "failed",
+        counts: { passed: 0, failed: 0, skipped: 0 },
+        failures: [],
+      });
+    },
+  );
+
   it("replaces settled state with checking when another check begins", () => {
     let current: WatchSnapshot = { state: "checking" };
     const reporter = new SnapshotReporter((snapshot) => {
