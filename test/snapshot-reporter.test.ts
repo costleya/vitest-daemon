@@ -41,6 +41,30 @@ function moduleWithTests(
 }
 
 describe("SnapshotReporter", () => {
+  it("ignores a late old run while a restarted server is attaching", () => {
+    let current: WatchSnapshot = { state: "checking" };
+    const module = moduleWithTests(["passed"]);
+    const vitest = {
+      state: { getTestModules: () => [module] },
+    } as unknown as Vitest;
+    const reporter = new SnapshotReporter((snapshot) => {
+      current = snapshot;
+    });
+    reporter.onInit(vitest);
+    reporter.onTestRunEnd([module], [], "passed");
+    expect(current).toMatchObject({ state: "passed" });
+    reporter.onServerRestart();
+    reporter.onTestRunEnd([module], [], "passed");
+    expect(current).toEqual({ state: "checking" });
+    reporter.onInit(vitest);
+    reporter.onTestRunStart([]);
+    reporter.onTestRunEnd([module], [], "passed");
+    expect(current).toMatchObject({
+      state: "passed",
+      counts: { passed: 1, failed: 0, skipped: 0 },
+    });
+  });
+
   it("does not restore a removed file from a late collection, but accepts its recreation", () => {
     let current: WatchSnapshot = { state: "checking" };
     const removedPath = "/fixture/a.test.ts";

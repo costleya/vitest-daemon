@@ -66,34 +66,49 @@ function moduleFailure(
 
 export class SnapshotReporter implements Reporter {
   readonly #sink: SnapshotSink;
+  readonly #onRestart: () => void;
   #vitest?: Vitest;
   #unhandledErrors: ReadonlyArray<SerializedError> = [];
   #checking = true;
+  #restarting = false;
   #unexplainedFailure = false;
   readonly #removed = new Set<string>();
 
-  constructor(sink: SnapshotSink) {
+  constructor(sink: SnapshotSink, onRestart: () => void = () => {}) {
     this.#sink = sink;
+    this.#onRestart = onRestart;
   }
 
   onInit(vitest: Vitest): void {
     this.#vitest = vitest;
     this.#unhandledErrors = [];
     this.#unexplainedFailure = false;
+    this.#restarting = false;
     this.#removed.clear();
   }
 
+  onServerRestart(): void {
+    this.#checking = true;
+    this.#restarting = true;
+    this.#removed.clear();
+    this.#sink({ state: "checking" });
+    this.#onRestart();
+  }
+
   onTestRemoved(trigger?: string): void {
+    if (this.#restarting) return;
     if (trigger) this.#removed.add(trigger);
     if (!this.#checking) this.#publish([], this.#unhandledErrors);
   }
 
   onWatcherRerun(): void {
+    if (this.#restarting) return;
     this.#checking = true;
     this.#sink({ state: "checking" });
   }
 
   onTestRunStart(specifications: ReadonlyArray<TestSpecification> = []): void {
+    if (this.#restarting) return;
     for (const specification of specifications) {
       this.#removed.delete(specification.moduleId);
     }
@@ -106,6 +121,7 @@ export class SnapshotReporter implements Reporter {
     unhandledErrors: ReadonlyArray<SerializedError>,
     reason: TestRunEndReason,
   ): void {
+    if (this.#restarting) return;
     this.#checking = false;
     this.#unhandledErrors = unhandledErrors;
     this.#unexplainedFailure =

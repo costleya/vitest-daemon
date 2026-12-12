@@ -651,6 +651,43 @@ describe("vitest-daemon CLI", { concurrent: false }, () => {
     });
   }, 60_000);
 
+  it("replaces the selection after a config restart while retaining CLI project filters", async () => {
+    const root = await createWatchFixture("config-restart");
+    await rm(path.join(root, "sample.test.mjs"));
+    const config = (restarted: boolean) => ({
+      reporters: ["verbose"],
+      projects: [
+        {
+          test: {
+            name: "alpha",
+            include: restarted ? ["b.test.ts"] : ["a.test.ts", "b.test.ts"],
+            env: { RUN_MARKER: restarted ? "config-restarted" : "initial" },
+          },
+        },
+        { test: { name: "beta", include: ["a.test.ts"] } },
+      ],
+    });
+    await writeConfig(root, config(false));
+    await writeWatchCase(root, "a.test.ts", "A", false);
+    await copyFile(
+      path.join(fixtureSources, "restart-case.ts"),
+      path.join(root, "b.test.ts"),
+    );
+    await command(root, "start", "config", "--", "--project", "alpha");
+    expect(await waitForSnapshot(root, "config", "failed")).toMatchObject({
+      counts: { passed: 1, failed: 1, skipped: 0 },
+      failures: [{ project: "alpha", file: "a.test.ts" }],
+    });
+    await writeConfig(root, config(true));
+    await releaseWatchCase(root, "config", "config-restarted");
+    expect(await waitForSettled(root, "config")).toMatchObject({
+      state: "passed",
+      counts: { passed: 1, failed: 0, skipped: 0 },
+      failures: [],
+      unhandledErrors: [],
+    });
+  }, 60_000);
+
   it("retains an unchanged failing suite hook when another file reruns", async () => {
     const root = await createWatchFixture("suite-hook");
     await rm(path.join(root, "sample.test.mjs"));
@@ -680,6 +717,30 @@ describe("vitest-daemon CLI", { concurrent: false }, () => {
     await writeWatchCase(root, "b.test.ts", "B rerun", true, "hook-b-rerun");
     await releaseWatchCase(root, "hooks", "hook-b-rerun");
     expect(await waitForSettled(root, "hooks")).toMatchObject(failure);
+  }, 60_000);
+
+  it("reports a failure when a config restart removes the selected project", async () => {
+    const root = await createFixture("config-project-removed");
+    await command(root, "start", "config", "--", "--project", "unit");
+    expect(await waitForSnapshot(root, "config", "passed")).toMatchObject({
+      counts: { passed: 1, failed: 0, skipped: 0 },
+    });
+    await writeConfig(root, {
+      reporters: ["verbose"],
+      projects: [{ test: { name: "other", include: ["sample.test.mjs"] } }],
+    });
+    const failed = await waitForSnapshot(root, "config", "failed");
+    expect(failed).toMatchObject({
+      failures: [
+        {
+          errors: [
+            expect.objectContaining({
+              message: expect.stringMatching(/restart/i),
+            }),
+          ],
+        },
+      ],
+    });
   }, 60_000);
 
   it.each(["hang", "reject", "socket-lost", "startup-hang"])(

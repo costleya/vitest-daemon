@@ -24,6 +24,7 @@ type VitestContext = {
   shouldKeepServer(): boolean;
   start(filters?: string[]): Promise<unknown>;
   reporters: unknown[];
+  onAfterSetServer?(callback: () => Promise<void>): void;
 };
 
 type VitestNode = {
@@ -113,10 +114,26 @@ export async function runDaemon(options: DaemonOptions): Promise<void> {
   let vitest: VitestContext | undefined;
   let shutdownPromise: Promise<void> | undefined;
   let initialization: Promise<void> | undefined;
+  let restartTimer: NodeJS.Timeout | undefined;
 
-  const reporter = new SnapshotReporter((value) => {
-    snapshot = value;
-  });
+  const reporter = new SnapshotReporter(
+    (value) => {
+      snapshot = value;
+    },
+    () => {
+      if (shutdownPromise) return;
+      clearTimeout(restartTimer);
+      restartTimer = setTimeout(() => {
+        restartTimer = undefined;
+        reportInitializationError(
+          new Error(
+            "Vitest did not finish restarting within 10 seconds. Check vitest-daemon output for details and restart the daemon if needed.",
+          ),
+        );
+      }, 10_000);
+      restartTimer.unref();
+    },
+  );
 
   const server: Server = createServer((connection) => {
     void readRequest(connection)
@@ -152,6 +169,7 @@ export async function runDaemon(options: DaemonOptions): Promise<void> {
 
   function shutdown(): Promise<void> {
     if (shutdownPromise) return shutdownPromise;
+    clearTimeout(restartTimer);
     lifecycle = "stopping";
     // Keep discovery and the control socket available until the process exits.
     // This timer also covers startup and a rejected or hung close operation.
@@ -215,31 +233,47 @@ export async function runDaemon(options: DaemonOptions): Promise<void> {
         { stdout: outputStream, stderr: outputStream },
       );
       vitest.reporters.push(reporter);
+      const context = vitest;
+      context.onAfterSetServer?.(async () => {
+        clearTimeout(restartTimer);
+        restartTimer = undefined;
+        if (shutdownPromise) return;
+        context.reporters.push(reporter);
+        try {
+          await context.start(parsed.filter);
+        } catch (error) {
+          reportInitializationError(error);
+        }
+      });
       await vitest.start(parsed.filter);
       if (!vitest.shouldKeepServer()) {
         throw new Error("Vitest did not remain in watch mode.");
       }
       if (!shutdownPromise) lifecycle = "running";
     } catch (error) {
-      snapshot = {
-        state: "failed",
-        counts: { passed: 0, failed: 0, skipped: 0 },
-        failures: [
-          {
-            errors: [
-              {
-                message: error instanceof Error ? error.message : String(error),
-                ...(error instanceof Error && error.stack
-                  ? { stack: error.stack }
-                  : {}),
-              },
-            ],
-          },
-        ],
-        unhandledErrors: [],
-      };
+      reportInitializationError(error);
       if (!shutdownPromise) lifecycle = "running";
     }
   })();
   await initialization;
+
+  function reportInitializationError(error: unknown): void {
+    snapshot = {
+      state: "failed",
+      counts: { passed: 0, failed: 0, skipped: 0 },
+      failures: [
+        {
+          errors: [
+            {
+              message: error instanceof Error ? error.message : String(error),
+              ...(error instanceof Error && error.stack
+                ? { stack: error.stack }
+                : {}),
+            },
+          ],
+        },
+      ],
+      unhandledErrors: [],
+    };
+  }
 }
