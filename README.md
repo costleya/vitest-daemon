@@ -24,6 +24,18 @@ reported without switching to another runner. The selected runner remains a
 dependency of the project being watched, not of the global installation.
 Existing Vitest projects use the same API and commands as before.
 
+## Install the skill through s-obvious-dev-plugins
+
+Pin `https://github.com/costleya/vitest-daemon.git` and a full commit SHA under
+`extensions.vitest-daemon` in the plugin's `tools.lock.json`. Global setup or
+update reads [install-manifest.json](install-manifest.json) from that commit
+and installs the same skill as `vitest-daemon install` into
+`$CODEX_HOME/skills/vitest-daemon/SKILL.md`.
+
+Keep the separate `tools.vitest-daemon` pin for the CLI. If the plugin already
+bundles the skill, retire that copy when enabling the extension to avoid
+duplicate skills.
+
 ## Commands
 
 Run commands from the worktree they belong to, or pass `--root <path>`.
