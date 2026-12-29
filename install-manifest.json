@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "files": {
+    "skills/vitest-daemon/SKILL.md": ".agents/skills/vitest-daemon/SKILL.md"
+  }
+}

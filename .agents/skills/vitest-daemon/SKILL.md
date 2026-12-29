@@ -15,6 +15,12 @@ The daemon prefers the worktree's `vitest/node` API, then falls back to
 `vite-plus/test/node` or `vitest/test/node` for Vite+ aliased as `vitest`.
 Import failures from a resolved API are reported without switching runners.
 
+A missing `vitest/node` alone does not establish incompatibility in a Vite+
+project. Use the installed daemon's actual startup and snapshot result to
+check compatibility. Do not install standalone Vitest into a Vite+ project
+just to satisfy a resolution check. Daemon startup requires local socket
+access; distinguish a sandbox permission failure from a runner/API failure.
+
 ## Choose the workflow
 
 - Use `vitest-daemon` for every Vitest watch, whether one agent or several agents consume its results.
